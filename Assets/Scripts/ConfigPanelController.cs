@@ -137,7 +137,12 @@ public class ConfigPanelController : MonoBehaviour
         if (bgmVolumeSlider) bgmVolumeSlider.onValueChanged.AddListener(val => UpdateSliderText(bgmVolumeValueText, val, "{0:P0}"));
         if (seVolumeSlider) seVolumeSlider.onValueChanged.AddListener(val => UpdateSliderText(seVolumeValueText, val, "{0:P0}"));
         if (voiceVolumeSlider) voiceVolumeSlider.onValueChanged.AddListener(val => UpdateSliderText(voiceVolumeValueText, val, "{0:P0}"));
-        if (ttsSpeedSlider) ttsSpeedSlider.onValueChanged.AddListener(val => UpdateSliderText(ttsSpeedValueText, val, "{0:F2}x"));
+        if (ttsSpeedSlider)
+        {
+            ttsSpeedSlider.minValue = 0.25f;
+            ttsSpeedSlider.maxValue = 4.0f;
+            ttsSpeedSlider.onValueChanged.AddListener(val => UpdateSliderText(ttsSpeedValueText, val, "{0:F2}x"));
+        }
 
         // Category Buttons
         if (categoryButtons != null)
