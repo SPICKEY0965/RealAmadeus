@@ -127,8 +127,10 @@ public class AmadeusChatController : MonoBehaviour
 
     [Header("Feature Integrations")]
     public BackLogController backLog;
-    public StatusPanelController statusPanel; // [NEW] Ensure this is referenced
+    public StatusPanelController statusPanel;
+    public VoiceService voiceService; // Added Reference
 
+    private AudioSource voiceAudioSource; // Internal reference
     private float requestStartTime;
 
     // ═══ System Prompt ═══
@@ -503,6 +505,13 @@ Examples:
             menuPanelController = FindObjectOfType<MenuPanelController>();
             if (menuPanelController != null) Debug.Log("AmadeusChatController: Auto-linked MenuPanelController reference.");
         }
+
+        // Initialize AudioSource for Voice
+        voiceAudioSource = gameObject.AddComponent<AudioSource>();
+        voiceAudioSource.playOnAwake = false;
+        voiceAudioSource.loop = false;
+        // Optionally set spatial blend, volume from prefs etc.
+        voiceAudioSource.volume = PlayerPrefs.GetFloat("Config_VoiceVol", 1.0f);
 
         // Initialize Status Panel with current settings
         UpdateStatusPanelStats(0f);
@@ -1087,9 +1096,6 @@ Maintain Kurisu's character voice and emotions while conveying the information."
         // Record emotion in memory
         if (memoryManager != null) memoryManager.RecordEmotion(tag);
 
-        // Record emotion in memory
-        if (memoryManager != null) memoryManager.RecordEmotion(tag);
-
         // ─── Latency Measurement End & Stats Update ───
         float latency = (Time.realtimeSinceStartup - requestStartTime) * 1000f;
         UpdateStatusPanelStats(latency);
@@ -1100,6 +1106,9 @@ Maintain Kurisu's character voice and emotions while conveying the information."
 
         currentFullText = displayText;
         SetState(ChatState.Typing);
+
+        // Fetch and Play Voice
+        FetchAndPlayVoice(displayText);
 
         if (typewriterCoroutine != null) StopCoroutine(typewriterCoroutine);
         typewriterCoroutine = StartCoroutine(TypewriterEffect(displayText));
@@ -1241,7 +1250,45 @@ Maintain Kurisu's character voice and emotions while conveying the information."
 
         conversationHistory.Add(new AIService.ChatMessage("assistant", cleanResponse));
 
+        // Fetch and Play Voice
+        FetchAndPlayVoice(cleanResponse);
+
         // BackLog logging is now handled per-page in StreamingTypewriterEffect
+    }
+
+    /// <summary>
+    /// Fetches audio from TTS service and plays it.
+    /// </summary>
+    private void FetchAndPlayVoice(string text)
+    {
+        if (voiceService == null)
+        {
+            Debug.LogWarning("[AmadeusChatController] voiceService reference is missing!");
+            return;
+        }
+
+        bool ttsEnabled = PlayerPrefs.GetInt("Config_TtsEnabled", 0) == 1;
+        if (!ttsEnabled)
+        {
+            Debug.Log("[AmadeusChatController] TTS is disabled in PlayerPrefs.");
+            return;
+        }
+
+        Debug.Log($"[AmadeusChatController] FetchAndPlayVoice triggered for: {text}");
+
+        voiceService.FetchVoice(text, (clip) =>
+        {
+            Debug.Log("[AmadeusChatController] Voice received and playing.");
+            if (voiceAudioSource != null && clip != null)
+            {
+                voiceAudioSource.clip = clip;
+                voiceAudioSource.Play();
+                isSpeaking = true; // Ensure mouth starts moving if audio is playing
+            }
+        }, (error) =>
+        {
+            Debug.LogWarning($"[TTS Error] {error}");
+        });
     }
 
     public void OnAPIError(string error)

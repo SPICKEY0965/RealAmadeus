@@ -45,6 +45,14 @@ public class ConfigPanelController : MonoBehaviour
     public TMP_InputField apiKeyInputField;
     public TMP_InputField modelNameInputField;
     public Toggle webSearchToggle;
+    [Header("TTS Settings")]
+    public Toggle ttsEnabledToggle;
+    public TMP_InputField ttsEndpointInputField;
+    public TMP_InputField ttsApiKeyInputField;
+    public TMP_InputField ttsVoiceInputField;
+    public Slider ttsSpeedSlider;
+    public TextMeshProUGUI ttsSpeedValueText;
+
     [Header("Vertex AI Settings")]
     public TMP_InputField vertexProjectInputField;
     public TMP_InputField vertexLocationInputField;
@@ -80,6 +88,14 @@ public class ConfigPanelController : MonoBehaviour
     private const string PREF_API_KEY = "Config_ApiKey";
     private const string PREF_MODEL_NAME = "Config_ModelName";
     private const string PREF_WEB_SEARCH = "Config_WebSearch";
+
+    // TTS Prefs
+    private const string PREF_TTS_ENABLED = "Config_TtsEnabled";
+    private const string PREF_TTS_ENDPOINT = "Config_TtsEndpoint";
+    private const string PREF_TTS_API_KEY = "Config_TtsApiKey";
+    private const string PREF_TTS_VOICE = "Config_TtsVoice";
+    private const string PREF_TTS_SPEED = "Config_TtsSpeed";
+
     private const string PREF_VERTEX_PROJECT = "Config_VertexProject";
     private const string PREF_VERTEX_LOCATION = "Config_VertexLocation";
 
@@ -121,6 +137,7 @@ public class ConfigPanelController : MonoBehaviour
         if (bgmVolumeSlider) bgmVolumeSlider.onValueChanged.AddListener(val => UpdateSliderText(bgmVolumeValueText, val, "{0:P0}"));
         if (seVolumeSlider) seVolumeSlider.onValueChanged.AddListener(val => UpdateSliderText(seVolumeValueText, val, "{0:P0}"));
         if (voiceVolumeSlider) voiceVolumeSlider.onValueChanged.AddListener(val => UpdateSliderText(voiceVolumeValueText, val, "{0:P0}"));
+        if (ttsSpeedSlider) ttsSpeedSlider.onValueChanged.AddListener(val => UpdateSliderText(ttsSpeedValueText, val, "{0:F2}x"));
 
         // Category Buttons
         if (categoryButtons != null)
@@ -320,7 +337,6 @@ public class ConfigPanelController : MonoBehaviour
         if (languageDropdown) languageDropdown.SetValueWithoutNotify(currentLanguageIndex);
         
         if (textSpeedSlider) { textSpeedSlider.value = PlayerPrefs.GetFloat(PREF_TEXT_SPEED, 1.0f); UpdateSliderText(textSpeedValueText, textSpeedSlider.value, "{0:P0}"); }
-        if (textSpeedSlider) { textSpeedSlider.value = PlayerPrefs.GetFloat(PREF_TEXT_SPEED, 1.0f); UpdateSliderText(textSpeedValueText, textSpeedSlider.value, "{0:P0}"); }
         if (autoSpeedSlider) { autoSpeedSlider.value = PlayerPrefs.GetFloat(PREF_AUTO_SPEED, 3.0f); UpdateSliderText(autoSpeedValueText, autoSpeedSlider.value, "{0:F1}s"); }
         if (autoModeToggle) autoModeToggle.isOn = PlayerPrefs.GetInt(PREF_AUTO_MODE, 0) == 1; // Load Auto Mode
 
@@ -331,6 +347,13 @@ public class ConfigPanelController : MonoBehaviour
 
         if (screenModeDropdown) screenModeDropdown.value = PlayerPrefs.GetInt(PREF_SCREEN_MODE, 0);
         if (resolutionDropdown) resolutionDropdown.value = PlayerPrefs.GetInt(PREF_RESOLUTION, 0);
+
+        // TTS Settings Load
+        if (ttsEnabledToggle) ttsEnabledToggle.isOn = PlayerPrefs.GetInt(PREF_TTS_ENABLED, 0) == 1;
+        if (ttsEndpointInputField) ttsEndpointInputField.text = PlayerPrefs.GetString(PREF_TTS_ENDPOINT, "https://api.openai.com/v1/audio/speech");
+        if (ttsApiKeyInputField) ttsApiKeyInputField.text = PlayerPrefs.GetString(PREF_TTS_API_KEY, "");
+        if (ttsVoiceInputField) ttsVoiceInputField.text = PlayerPrefs.GetString(PREF_TTS_VOICE, "alloy");
+        if (ttsSpeedSlider) { ttsSpeedSlider.value = PlayerPrefs.GetFloat(PREF_TTS_SPEED, 1.0f); UpdateSliderText(ttsSpeedValueText, ttsSpeedSlider.value, "{0:F2}x"); }
 
         if (apiProviderDropdown) 
         {
@@ -449,6 +472,13 @@ public class ConfigPanelController : MonoBehaviour
 
         if (screenModeDropdown) PlayerPrefs.SetInt(PREF_SCREEN_MODE, screenModeDropdown.value);
         if (resolutionDropdown) PlayerPrefs.SetInt(PREF_RESOLUTION, resolutionDropdown.value);
+
+        // TTS Settings Save
+        if (ttsEnabledToggle) PlayerPrefs.SetInt(PREF_TTS_ENABLED, ttsEnabledToggle.isOn ? 1 : 0);
+        if (ttsEndpointInputField) PlayerPrefs.SetString(PREF_TTS_ENDPOINT, ttsEndpointInputField.text);
+        if (ttsApiKeyInputField) PlayerPrefs.SetString(PREF_TTS_API_KEY, ttsApiKeyInputField.text);
+        if (ttsVoiceInputField) PlayerPrefs.SetString(PREF_TTS_VOICE, ttsVoiceInputField.text);
+        if (ttsSpeedSlider) PlayerPrefs.SetFloat(PREF_TTS_SPEED, ttsSpeedSlider.value);
 
         if (apiProviderDropdown) PlayerPrefs.SetInt(PREF_API_PROVIDER, apiProviderDropdown.value);
         
@@ -716,6 +746,12 @@ public class ConfigPanelController : MonoBehaviour
             { "LLM APIプロバイダ", "LLM API Provider" },
             { "LLM モデル名", "LLM Model Name" },
             { "LLM Web検索", "LLM Web Search" },
+            { "音声合成 (TTS)", "Text-to-Speech (TTS)" },
+            { "TTS 有効", "Enable TTS" },
+            { "TTS エンドポイント", "TTS Endpoint" },
+            { "TTS APIキー", "TTS API Key" },
+            { "TTS ボイス名", "TTS Voice Name" },
+            { "TTS 話速", "TTS Speed" },
             { "※ Vertexを使用するためには、gCloud CLIのインストールが必要です。", "* gCloud CLI is required to use Vertex." }
         };
 
