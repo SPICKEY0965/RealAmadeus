@@ -133,6 +133,23 @@ public class AmadeusChatController : MonoBehaviour
     private AudioSource voiceAudioSource; // Internal reference
     private float requestStartTime;
 
+    // ═══ TTS & Lip Sync ═══
+    public class ChatPage
+    {
+        public string Text = "";
+        public AudioClip VoiceClip = null;
+        public bool IsVoiceReady = false;
+        public bool HasVoiceError = false;
+    }
+    private List<ChatPage> chatPages = new List<ChatPage>();
+    private int currentChatPageIndex = 0;
+    private StringBuilder ttsRawBuffer = new StringBuilder();
+
+    // Lip sync variables
+    private float[] audioSamples = new float[512];
+    public float lipSyncSensitivity = 10.0f;
+    public float lipSyncSmoothness = 12.0f;
+
     // ═══ System Prompt ═══
     private const string KURISU_SYSTEM_PROMPT =
 @"あなたは牧瀬紅莉栖（まきせ くりす）——Amadeusシステム上で再現された記憶と人格のデジタルコピー。
@@ -463,7 +480,6 @@ Examples:
     {
         CacheKurisuReferences();
         ConfigureChatInputForWrapping();
-        ResolveLanguageTargets();
 
         // Build system prompt with memory context
         string systemPrompt = BuildFullSystemPrompt();
@@ -724,12 +740,16 @@ Examples:
                 }
                 else if (isWaitingForInput && isAutoMode)
                 {
-                    autoModeTimer += Time.deltaTime;
-                    float waitTime = PlayerPrefs.GetFloat("Config_AutoSpeed", 3.0f);
-                    if (autoModeTimer >= waitTime)
+                    bool isVoiceStillPlaying = voiceAudioSource != null && voiceAudioSource.isPlaying;
+                    if (!isVoiceStillPlaying)
                     {
-                        isWaitingForInput = false;
-                        autoModeTimer = 0f;
+                        autoModeTimer += Time.deltaTime;
+                        float waitTime = PlayerPrefs.GetFloat("Config_AutoSpeed", 3.0f);
+                        if (autoModeTimer >= waitTime)
+                        {
+                            isWaitingForInput = false;
+                            autoModeTimer = 0f;
+                        }
                     }
                 }
                 break;
@@ -740,11 +760,15 @@ Examples:
                 }
                 else if (isAutoMode)
                 {
-                    autoModeTimer += Time.deltaTime;
-                    float waitTime = PlayerPrefs.GetFloat("Config_AutoSpeed", 3.0f);
-                    if (autoModeTimer >= waitTime)
+                    bool isVoiceStillPlaying = voiceAudioSource != null && voiceAudioSource.isPlaying;
+                    if (!isVoiceStillPlaying)
                     {
-                        SetState(ChatState.InputReady);
+                        autoModeTimer += Time.deltaTime;
+                        float waitTime = PlayerPrefs.GetFloat("Config_AutoSpeed", 3.0f);
+                        if (autoModeTimer >= waitTime)
+                        {
+                            SetState(ChatState.InputReady);
+                        }
                     }
                 }
                 break;
@@ -843,19 +867,33 @@ Examples:
         // ═══ 7. Lip sync ═══
         if (paramMouthOpenY != null)
         {
+            float targetMouthOpen = 0f;
             bool isActivelyTyping = isSpeaking && (currentState == ChatState.Typing || currentState == ChatState.StreamingTyping) && !skipTyping;
-            if (isActivelyTyping)
+            bool ttsEnabled = voiceService != null && voiceService.IsTtsEnabled;
+            bool isAudioPlaying = voiceAudioSource != null && voiceAudioSource.isPlaying;
+
+            if (isAudioPlaying)
             {
+                // 音声波形ベースの計算
+                voiceAudioSource.GetOutputData(audioSamples, 0);
+                float sum = 0f;
+                for (int i = 0; i < audioSamples.Length; i++)
+                {
+                    sum += audioSamples[i] * audioSamples[i];
+                }
+                float rmsValue = Mathf.Sqrt(sum / audioSamples.Length);
+                
+                // 無音時はフォールバックせず、波形に忠実に従う（荒ぶり防止）
+                targetMouthOpen = Mathf.Clamp01(rmsValue * lipSyncSensitivity);
+            }
+            else if (isActivelyTyping)
+            {
+                // TTSオフ時や音声待ちの間は従来のタイピング連動
                 float t = Time.time;
-                float mouth = Mathf.Abs(Mathf.Sin(t * 12f)) * 0.5f
-                            + Mathf.Abs(Mathf.Sin(t * 7.3f)) * 0.3f
-                            + Mathf.PerlinNoise(t * 8f, 5f) * 0.2f;
-                paramMouthOpenY.Value = Mathf.Clamp01(mouth);
+                targetMouthOpen = Mathf.Abs(Mathf.Sin(t * 12f)) * 0.5f + Mathf.Abs(Mathf.Sin(t * 7.3f)) * 0.3f + Mathf.PerlinNoise(t * 8f, 5f) * 0.2f;
             }
-            else
-            {
-                paramMouthOpenY.Value = Mathf.Lerp(paramMouthOpenY.Value, 0f, dt * 10f);
-            }
+
+            paramMouthOpenY.Value = Mathf.Lerp(paramMouthOpenY.Value, targetMouthOpen, dt * lipSyncSmoothness);
         }
 
         // ═══ 8. Breathing ═══
@@ -1076,19 +1114,6 @@ Maintain Kurisu's character voice and emotions while conveying the information."
             // テキストからすべての許可タグを綺麗に消し去る
             displayText = System.Text.RegularExpressions.Regex.Replace(displayText, pattern, "", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
         }
-        else
-        {
-            // 正規表現にマッチしなかったが、万が一 [ ] だけが残っている場合の従来のフォールバック（不要かもしれないが一応残す）
-            if (displayText.StartsWith("["))
-            {
-                int closeBracket = displayText.IndexOf("]");
-                if (closeBracket > 0)
-                {
-                    tag = displayText.Substring(1, closeBracket - 1);
-                    displayText = displayText.Substring(closeBracket + 1).Trim();
-                }
-            }
-        }
 
         // Trigger emotion & expression
         ProcessEmotion(tag);
@@ -1107,17 +1132,21 @@ Maintain Kurisu's character voice and emotions while conveying the information."
         currentFullText = displayText;
         SetState(ChatState.Typing);
 
-        // Fetch and Play Voice
-        FetchAndPlayVoice(displayText);
+        // Reset TTS Queues
+        chatPages.Clear();
+        currentChatPageIndex = 0;
+        ttsRawBuffer.Clear();
+        streamComplete = true; // non-streaming is instantly complete
+
+        ExtractTTSPages(displayText, true);
 
         if (typewriterCoroutine != null) StopCoroutine(typewriterCoroutine);
-        typewriterCoroutine = StartCoroutine(TypewriterEffect(displayText));
+        typewriterCoroutine = StartCoroutine(UnifiedTypewriterRoutine());
     }
 
     // ─── Streaming response ───
     private void OnStreamToken(string token)
     {
-        // First token received -> Calculate Latency (Time to First Token)
         if (streamBuffer.Length == 0 && !streamEmotionParsed)
         {
              float latency = (Time.realtimeSinceStartup - requestStartTime) * 1000f;
@@ -1157,8 +1186,8 @@ Maintain Kurisu's character voice and emotions while conveying the information."
                     {
                         // Still inside <think> block, wait for it to close
                         return;
-                    }
                 }
+            }
                 else
                 {
                     // Starts with < but not <think>, treat as normal content
@@ -1205,12 +1234,19 @@ Maintain Kurisu's character voice and emotions while conveying the information."
                     // Remove tag from buffer, keep the rest
                     string remaining = current.Substring(closeBracket + 1).TrimStart();
                     streamBuffer.Clear();
-                    streamBuffer.Append(remaining);
+                    
+                    // Reset TTS Queues
+                    chatPages.Clear();
+                    currentChatPageIndex = 0;
+                    ttsRawBuffer.Clear();
+                    streamComplete = false;
+
+                    ExtractTTSPages(remaining, false);
 
                     // Start streaming display
                     SetState(ChatState.StreamingTyping);
                     if (typewriterCoroutine != null) StopCoroutine(typewriterCoroutine);
-                    typewriterCoroutine = StartCoroutine(StreamingTypewriterEffect());
+                    typewriterCoroutine = StartCoroutine(UnifiedTypewriterRoutine());
                 }
                 // else: tag not complete yet, wait for more tokens
             }
@@ -1219,10 +1255,24 @@ Maintain Kurisu's character voice and emotions while conveying the information."
                 // No tag found and not a potential XML tag, start displaying
                 streamEmotionParsed = true;
                 ProcessEmotion("NORMAL");
+                
+                chatPages.Clear();
+                currentChatPageIndex = 0;
+                ttsRawBuffer.Clear();
+                streamComplete = false;
+
+                ExtractTTSPages(current, false);
+
                 SetState(ChatState.StreamingTyping);
                 if (typewriterCoroutine != null) StopCoroutine(typewriterCoroutine);
-                typewriterCoroutine = StartCoroutine(StreamingTypewriterEffect());
+                typewriterCoroutine = StartCoroutine(UnifiedTypewriterRoutine());
             }
+        }
+        else
+        {
+            // streamEmotionParsed == true
+            // ストリーミング中のトークンを追加して文を抽出
+            ExtractTTSPages(token, false);
         }
     }
 
@@ -1250,200 +1300,200 @@ Maintain Kurisu's character voice and emotions while conveying the information."
 
         conversationHistory.Add(new AIService.ChatMessage("assistant", cleanResponse));
 
-        // Fetch and Play Voice
-        FetchAndPlayVoice(cleanResponse);
-
-        // BackLog logging is now handled per-page in StreamingTypewriterEffect
+        // 残りのバッファを強制的に最後のページとして抽出
+        ExtractTTSPages("", true);
     }
 
-    /// <summary>
-    /// Fetches audio from TTS service and plays it.
-    /// </summary>
-    private void FetchAndPlayVoice(string text)
+    private void ExtractTTSPages(string newText, bool isFinal = false)
     {
-        if (voiceService == null)
-        {
-            Debug.LogWarning("[AmadeusChatController] voiceService reference is missing!");
-            return;
-        }
+        ttsRawBuffer.Append(newText);
+        string currentRaw = ttsRawBuffer.ToString();
+        int lastSplitIndex = 0;
 
-        bool ttsEnabled = PlayerPrefs.GetInt("Config_TtsEnabled", 0) == 1;
-        if (!ttsEnabled)
+        for (int i = 0; i < currentRaw.Length; i++)
         {
-            Debug.Log("[AmadeusChatController] TTS is disabled in PlayerPrefs.");
-            return;
-        }
-
-        Debug.Log($"[AmadeusChatController] FetchAndPlayVoice triggered for: {text}");
-
-        voiceService.FetchVoice(text, (clip) =>
-        {
-            Debug.Log("[AmadeusChatController] Voice received and playing.");
-            if (voiceAudioSource != null && clip != null)
+            char c = currentRaw[i];
+            bool isPauseChar = (c == '。' || c == '！' || c == '？' || c == '!' || c == '?' || c == '\n');
+            
+            if (isPauseChar)
             {
-                voiceAudioSource.clip = clip;
-                voiceAudioSource.Play();
-                isSpeaking = true; // Ensure mouth starts moving if audio is playing
+                if (i + 1 < currentRaw.Length)
+                {
+                    char nextC = currentRaw[i + 1];
+                    if (nextC == '」' || nextC == '）' || nextC == ')' || nextC == '』' || nextC == '”')
+                    {
+                        isPauseChar = false;
+                    }
+                }
             }
-        }, (error) =>
+
+            if (isPauseChar)
+            {
+                string pageText = currentRaw.Substring(lastSplitIndex, i - lastSplitIndex + 1).Trim();
+                if (!string.IsNullOrEmpty(pageText))
+                {
+                    CreateAndFetchChatPage(pageText);
+                }
+                lastSplitIndex = i + 1;
+            }
+        }
+
+        if (isFinal && lastSplitIndex < currentRaw.Length)
         {
-            Debug.LogWarning($"[TTS Error] {error}");
-        });
+            string finalPageText = currentRaw.Substring(lastSplitIndex).Trim();
+            if (!string.IsNullOrEmpty(finalPageText))
+            {
+                CreateAndFetchChatPage(finalPageText);
+            }
+            lastSplitIndex = currentRaw.Length;
+        }
+
+        if (lastSplitIndex > 0 && lastSplitIndex <= currentRaw.Length)
+        {
+            ttsRawBuffer.Remove(0, lastSplitIndex);
+        }
+    }
+
+    private void CreateAndFetchChatPage(string text)
+    {
+        ChatPage page = new ChatPage { Text = text };
+        chatPages.Add(page);
+
+        bool ttsEnabled = voiceService != null && PlayerPrefs.GetInt("Config_TtsEnabled", 0) == 1;
+
+        if (ttsEnabled)
+        {
+            Debug.Log($"[AmadeusChatController] Fetching voice for page: {text}");
+            voiceService.FetchVoice(text, (clip) =>
+            {
+                page.VoiceClip = clip;
+                page.IsVoiceReady = true;
+            }, (error) =>
+            {
+                Debug.LogWarning($"[TTS Error] {error}");
+                page.HasVoiceError = true;
+                page.IsVoiceReady = true;
+            });
+        }
+        else
+        {
+            page.IsVoiceReady = true;
+        }
     }
 
     public void OnAPIError(string error)
     {
         Debug.LogWarning($"[AI Error] {error}");
 
-        // ── Kurisu speaks the error in-character ──
         string kurisuMessage;
+        if (error.Contains("API Key") || error.Contains("API key") || error.Contains("設定されていません")) kurisuMessage = "……APIキーが設定されてないみたいよ。CONFIGから設定してちょうだい。";
+        else if (error.Contains("401") || error.Contains("authentication") || error.Contains("invalid key") || error.Contains("Unauthorized")) kurisuMessage = "APIキーが無効みたい……もう一度確認して設定し直してくれる？";
+        else if (error.Contains("429") || error.Contains("rate limit") || error.Contains("Rate limit") || error.Contains("quota")) kurisuMessage = "リクエストが多すぎるみたい。少し待ってからもう一度試してくれない？";
+        else if (error.Contains("timeout") || error.Contains("Timeout") || error.Contains("timed out")) kurisuMessage = "応答がタイムアウトしたわ……ネットワークの状態を確認してみて。";
+        else if (error.Contains("Cannot connect") || error.Contains("Cannot resolve") || error.Contains("Network") || error.Contains("ネットワーク")) kurisuMessage = "ネットワークに接続できないわ。インターネット接続を確認してちょうだい。";
+        else if (error.Contains("Unknown provider") || error.Contains("無効なプロバイダー")) kurisuMessage = "APIプロバイダーの設定がおかしいわ。CONFIGからプロバイダーを選び直して。";
+        else if (error.Contains("403") || error.Contains("Forbidden")) kurisuMessage = "このAPIへのアクセスが拒否されたわ。権限を確認してみて。";
+        else if (error.Contains("500") || error.Contains("Internal Server") || error.Contains("502") || error.Contains("503")) kurisuMessage = "サーバー側でエラーが起きてるみたい。しばらくしてからもう一度試して。";
+        else if (error.Contains("model") || error.Contains("Model")) kurisuMessage = "指定されたモデルが見つからないみたい。CONFIGからモデル名を確認して。";
+        else if (error.Contains("VertexOAuthService") || error.Contains("アクセストークン") || error.Contains("gcloud")) kurisuMessage = "Vertex AIの認証に失敗したわ。gcloudの設定を確認してみて。";
+        else kurisuMessage = "何かエラーが起きたみたい……もう一度試してくれる？";
 
-        if (error.Contains("API Key") || error.Contains("API key") || error.Contains("設定されていません"))
-        {
-            kurisuMessage = "……APIキーが設定されてないみたいよ。CONFIGから設定してちょうだい。";
-        }
-        else if (error.Contains("401") || error.Contains("authentication") || error.Contains("invalid key") || error.Contains("Unauthorized"))
-        {
-            kurisuMessage = "APIキーが無効みたい……もう一度確認して設定し直してくれる？";
-        }
-        else if (error.Contains("429") || error.Contains("rate limit") || error.Contains("Rate limit") || error.Contains("quota"))
-        {
-            kurisuMessage = "リクエストが多すぎるみたい。少し待ってからもう一度試してくれない？";
-        }
-        else if (error.Contains("timeout") || error.Contains("Timeout") || error.Contains("timed out"))
-        {
-            kurisuMessage = "応答がタイムアウトしたわ……ネットワークの状態を確認してみて。";
-        }
-        else if (error.Contains("Cannot connect") || error.Contains("Cannot resolve") || error.Contains("Network") || error.Contains("ネットワーク"))
-        {
-            kurisuMessage = "ネットワークに接続できないわ。インターネット接続を確認してちょうだい。";
-        }
-        else if (error.Contains("Unknown provider") || error.Contains("無効なプロバイダー"))
-        {
-            kurisuMessage = "APIプロバイダーの設定がおかしいわ。CONFIGからプロバイダーを選び直して。";
-        }
-        else if (error.Contains("403") || error.Contains("Forbidden"))
-        {
-            kurisuMessage = "このAPIへのアクセスが拒否されたわ。権限を確認してみて。";
-        }
-        else if (error.Contains("500") || error.Contains("Internal Server") || error.Contains("502") || error.Contains("503"))
-        {
-            kurisuMessage = "サーバー側でエラーが起きてるみたい。しばらくしてからもう一度試して。";
-        }
-        else if (error.Contains("model") || error.Contains("Model"))
-        {
-            kurisuMessage = "指定されたモデルが見つからないみたい。CONFIGからモデル名を確認して。";
-        }
-        else if (error.Contains("VertexOAuthService") || error.Contains("アクセストークン") || error.Contains("gcloud"))
-        {
-            kurisuMessage = "Vertex AIの認証に失敗したわ。gcloudの設定を確認してみて。";
-        }
-        else
-        {
-            kurisuMessage = "何かエラーが起きたみたい……もう一度試してくれる？";
-        }
-
-        // Show with ANGRY expression
         ProcessEmotion("ANGRY");
-
-        // ─── BackLog: Error message ───
         if (backLog != null) backLog.AddLog("Kurisu", kurisuMessage);
 
         currentFullText = kurisuMessage;
         SetState(ChatState.Typing);
+        
+        chatPages.Clear();
+        currentChatPageIndex = 0;
+        ttsRawBuffer.Clear();
+        streamComplete = true;
+        ExtractTTSPages(kurisuMessage, true);
+
         if (typewriterCoroutine != null) StopCoroutine(typewriterCoroutine);
-        typewriterCoroutine = StartCoroutine(TypewriterEffect(currentFullText));
+        typewriterCoroutine = StartCoroutine(UnifiedTypewriterRoutine());
     }
 
-    /// <summary>
-    /// Strips &lt;think&gt;...&lt;/think&gt; tags that qwen3 models may produce.
-    /// </summary>
     private string StripThinkingTags(string text)
     {
         if (string.IsNullOrEmpty(text)) return text;
-
         while (text.Contains("<think>"))
         {
             int start = text.IndexOf("<think>");
             int end = text.IndexOf("</think>");
-            if (end >= 0)
-            {
-                text = text.Substring(0, start) + text.Substring(end + 8);
-            }
-            else
-            {
-                // Unclosed think tag — remove everything from <think> onward
-                text = text.Substring(0, start);
-                break;
-            }
+            if (end >= 0) text = text.Substring(0, start) + text.Substring(end + 8);
+            else { text = text.Substring(0, start); break; }
         }
         return text.Trim();
     }
 
     // ═══════════════════════════════════════════
-    //  TYPEWRITER (standard, non-streaming)
+    //  UNIFIED TYPEWRITER
     // ═══════════════════════════════════════════
 
-    private IEnumerator TypewriterEffect(string text)
+    private IEnumerator UnifiedTypewriterRoutine()
     {
         skipTyping = false;
-        isSpeaking = true;
+        isSpeaking = false;
         isWaitingForInput = false;
 
         if (dialogueText == null) yield break;
         dialogueText.text = "";
-        string lastLoggedPageText = "";
 
         float speedMultiplier = PlayerPrefs.GetFloat("Config_TextSpeed", 1.0f);
         float baseDelay = defaultCharDelay / Mathf.Max(speedMultiplier, 0.1f);
 
-        for (int i = 0; i < text.Length; i++)
+        while (currentChatPageIndex < chatPages.Count || !streamComplete)
         {
-            // Pause while menu is open
-            if (menuPanelController != null && menuPanelController.IsMenuOpen)
+            while (menuPanelController != null && menuPanelController.IsMenuOpen) yield return null;
+
+            if (currentChatPageIndex < chatPages.Count)
             {
-                isSpeaking = false;
-                while (menuPanelController != null && menuPanelController.IsMenuOpen)
-                    yield return null;
-                isSpeaking = true;
-            }
-
-            char c = text[i];
-
-            // Skip leading whitespace if we just cleared the page
-            if (dialogueText.text.Length == 0 && char.IsWhiteSpace(c))
-            {
-                continue;
-            }
-
-            dialogueText.text += c;
-
-            // Pause Check
-            bool isPauseChar = (c == '。' || c == '！' || c == '？' || c == '!' || c == '?' || c == '\n');
-            // Don't pause if next char is closing bracket
-            if (isPauseChar && i + 1 < text.Length)
-            {
-                char nextC = text[i + 1];
-                if (nextC == '」' || nextC == '）' || nextC == ')' || nextC == '』' || nextC == '”')
+                ChatPage page = chatPages[currentChatPageIndex];
+                
+                // Wait for TTS to be ready
+                if (voiceService != null && PlayerPrefs.GetInt("Config_TtsEnabled", 0) == 1)
                 {
-                    isPauseChar = false;
+                    while (!page.IsVoiceReady) yield return null;
                 }
-            }
 
-            if (isPauseChar)
-            {
+                // Play Audio
+                if (page.VoiceClip != null && voiceAudioSource != null && !page.HasVoiceError)
+                {
+                    voiceAudioSource.clip = page.VoiceClip;
+                    voiceAudioSource.Play();
+                }
+
+                isSpeaking = true;
+                dialogueText.text = "";
+
+                // Type characters
+                for (int i = 0; i < page.Text.Length; i++)
+                {
+                    while (menuPanelController != null && menuPanelController.IsMenuOpen) yield return null;
+                    
+                    char c = page.Text[i];
+                    dialogueText.text += c;
+
+                    if (!skipTyping)
+                    {
+                        float delay = baseDelay;
+                        if (c == '、' || c == ',' || c == '…') delay = baseDelay * 2.5f;
+                        else if (c == '」' || c == '）') delay = baseDelay * 1.5f;
+                        yield return new WaitForSeconds(delay);
+                    }
+                }
+
                 isSpeaking = false;
+
+                if (backLog != null && !string.IsNullOrWhiteSpace(dialogueText.text))
+                {
+                    backLog.AddLog("Kurisu", dialogueText.text);
+                }
+
                 isWaitingForInput = true;
                 skipTyping = false;
                 autoModeTimer = 0f;
-
-                // ─── BackLog: log this page before waiting for input ───
-                string pageText = dialogueText.text;
-                if (backLog != null && !string.IsNullOrWhiteSpace(pageText))
-                {
-                    backLog.AddLog("Kurisu", pageText);
-                    lastLoggedPageText = pageText;
-                }
 
                 if (waitingIndicator)
                 {
@@ -1451,181 +1501,41 @@ Maintain Kurisu's character voice and emotions while conveying the information."
                     waitingIndicator.text = "▼";
                 }
 
-                while (isWaitingForInput) yield return null;
-                
+                while (isWaitingForInput)
+                {
+                    if (isAutoMode)
+                    {
+                        bool isVoiceStillPlaying = voiceAudioSource != null && voiceAudioSource.isPlaying;
+                        if (!isVoiceStillPlaying)
+                        {
+                            autoModeTimer += Time.deltaTime;
+                            float waitTime = PlayerPrefs.GetFloat("Config_AutoSpeed", 3.0f);
+                            if (autoModeTimer >= waitTime)
+                            {
+                                isWaitingForInput = false;
+                            }
+                        }
+                    }
+                    else if (Keyboard.current != null && Keyboard.current.enterKey.wasPressedThisFrame)
+                    {
+                        // Handle enter key manually to ensure we don't double dip Update() logic
+                    }
+                    yield return null;
+                }
+
                 if (waitingIndicator) waitingIndicator.gameObject.SetActive(false);
                 
-                // Only clear if we have more content to show (paging effect)
-                if (i + 1 < text.Length)
+                if (voiceAudioSource != null && voiceAudioSource.isPlaying)
                 {
-                    dialogueText.text = "";
-                    lastLoggedPageText = ""; // Reset since we cleared the text
+                    voiceAudioSource.Stop();
                 }
 
-                isSpeaking = true;
-            }
-            else if (!skipTyping)
-            {
-                float delay = baseDelay;
-                if (c == '、' || c == ',' || c == '…') delay = baseDelay * 2.5f;
-                else if (c == '」' || c == '）') delay = baseDelay * 1.5f;
-                yield return new WaitForSeconds(delay);
-            }
-        }
-
-        isSpeaking = false;
-
-        // ─── BackLog: log the final page (remaining text after last pause) ───
-        if (dialogueText != null)
-        {
-            string finalPage = dialogueText.text;
-            if (backLog != null && !string.IsNullOrWhiteSpace(finalPage) && finalPage != lastLoggedPageText)
-                backLog.AddLog("Kurisu", finalPage);
-        }
-
-        isWaitingForInput = false;
-        SetState(ChatState.WaitForAdvance);
-    }
-
-    // ═══════════════════════════════════════════
-    //  STREAMING TYPEWRITER
-    // ═══════════════════════════════════════════
-
-    private IEnumerator StreamingTypewriterEffect()
-    {
-        skipTyping = false;
-        isSpeaking = true;
-        streamDisplayIndex = 0;
-        isWaitingForInput = false;
-
-        if (dialogueText == null) yield break;
-        dialogueText.text = "";
-        string lastLoggedPageText = "";
-
-        float speedMultiplier = PlayerPrefs.GetFloat("Config_TextSpeed", 1.0f);
-        float baseDelay = defaultCharDelay / Mathf.Max(speedMultiplier, 0.1f);
-
-        while (true)
-        {
-            string currentBuffer = streamBuffer.ToString();
-
-            if (streamDisplayIndex < currentBuffer.Length)
-            {
-                // Pause while menu is open
-                if (menuPanelController != null && menuPanelController.IsMenuOpen)
-                {
-                    isSpeaking = false;
-                    while (menuPanelController != null && menuPanelController.IsMenuOpen)
-                        yield return null;
-                    isSpeaking = true;
-                }
-
-                // Parse character
-                char c = currentBuffer[streamDisplayIndex];
-
-                // Skip leading whitespace if we just cleared the page
-                if (dialogueText.text.Length == 0 && char.IsWhiteSpace(c))
-                {
-                    streamDisplayIndex++;
-                    continue;
-                }
-
-                // Handle emotion tags anywhere in the stream
-                if (c == '[')
-                {
-                    int closingIndex = currentBuffer.IndexOf(']', streamDisplayIndex);
-                    if (closingIndex != -1)
-                    {
-                        string tagBody = currentBuffer.Substring(streamDisplayIndex + 1, closingIndex - streamDisplayIndex - 1);
-                        // 指定のタグに一致するかチェックし、一致すれば表示から除外＆表情変更
-                        string patternMatch = @"^(NORMAL|SMILE|ANGRY|SAD|SURPRISED|BLUSH|WINK|DISGUST|SMUG|THINKING|PANIC)$";
-                        if (System.Text.RegularExpressions.Regex.IsMatch(tagBody, patternMatch, System.Text.RegularExpressions.RegexOptions.IgnoreCase))
-                        {
-                            ProcessEmotion(tagBody.ToUpper());
-                            streamDisplayIndex = closingIndex + 1; // タグ全体をスキップ
-                            continue;
-                        }
-                        // もし指定タグ以外（例えばユーザーが打った [括弧] など）なら、そのままスキップせずに表示へ回す
-                    }
-                }
-
-                // Display character
-                dialogueText.text += c;
-                streamDisplayIndex++;
-
-                // Pause Check
-                bool isPauseChar = (c == '。' || c == '！' || c == '？' || c == '!' || c == '?' || c == '\n');
-                // Don't pause if next char is closing bracket
-                if (isPauseChar && streamDisplayIndex < currentBuffer.Length)
-                {
-                    char nextC = currentBuffer[streamDisplayIndex];
-                    if (nextC == '」' || nextC == '）' || nextC == ')' || nextC == '』' || nextC == '”')
-                    {
-                        isPauseChar = false;
-                    }
-                }
-
-                if (isPauseChar)
-                {
-                    isSpeaking = false;
-                    isWaitingForInput = true;
-                    skipTyping = false;
-                    autoModeTimer = 0f;
-
-                    // ─── BackLog: log this page before waiting for input ───
-                    string pageText = dialogueText.text;
-                    if (backLog != null && !string.IsNullOrWhiteSpace(pageText))
-                    {
-                        backLog.AddLog("Kurisu", pageText);
-                        lastLoggedPageText = pageText;
-                    }
-
-                    if (waitingIndicator)
-                    {
-                        waitingIndicator.gameObject.SetActive(true);
-                        waitingIndicator.text = "▼";
-                    }
-
-                    while (isWaitingForInput) yield return null;
-                    
-                    if (waitingIndicator) waitingIndicator.gameObject.SetActive(false);
-                    
-                    // Only clear if we have more content to show (paging effect)
-                    if (streamDisplayIndex < currentBuffer.Length || !streamComplete)
-                    {
-                        dialogueText.text = "";
-                        lastLoggedPageText = ""; // Reset since we cleared the text
-                    }
-
-                    isSpeaking = true;
-                }
-                else if (!skipTyping)
-                {
-                    float delay = baseDelay;
-                    if (c == '、' || c == ',' || c == '…') delay = baseDelay * 2.5f;
-                    else if (c == '」' || c == '）') delay = baseDelay * 1.5f;
-                    yield return new WaitForSeconds(delay);
-                }
-            }
-            else if (streamComplete)
-            {
-                break;
+                currentChatPageIndex++;
             }
             else
             {
-                isSpeaking = false;
                 yield return null;
             }
-        }
-
-        isSpeaking = false;
-
-        // ─── BackLog: log the final page (remaining text after last pause) ───
-        if (dialogueText != null)
-        {
-            string finalPage = dialogueText.text;
-            if (backLog != null && !string.IsNullOrWhiteSpace(finalPage) && finalPage != lastLoggedPageText)
-                backLog.AddLog("Kurisu", finalPage);
         }
 
         streamBuffer.Clear();
@@ -1994,13 +1904,13 @@ Maintain Kurisu's character voice and emotions while conveying the information."
 
             case "PANIC":
                 // High frequency jitter
-                float panic = (Mathf.PerlinNoise(phase * 15f, 999f) - 0.5f) * 4f;
+                float panic = (Mathf.PerlinNoise(phase * 10f, 999f) - 0.5f) * 3f;
                 bodyX = Drift(phase, 2.0f, 6f, 2.0f) + panic;
                 bodyY = Drift(phase, 2.0f, 16f, 2.0f);
                 bodyZ = Drift(phase, 2.0f, 26f, 2.0f);
                 headX = Drift(phase, 3.0f, 36f, 3.0f) + panic;
-                headY = panic * 1.5f;
-                headZ = panic * 0.5f;
+                headY = panic * 1.2f;
+                headZ = panic * 0.4f;
                 break;
         }
     }
