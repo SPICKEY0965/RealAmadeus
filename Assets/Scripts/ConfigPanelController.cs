@@ -44,6 +44,7 @@ public class ConfigPanelController : MonoBehaviour
     public TMP_Dropdown apiProviderDropdown;
     public TMP_InputField apiKeyInputField;
     public TMP_InputField modelNameInputField;
+    public TMP_InputField endpointInputField;
     public Toggle webSearchToggle;
     [Header("TTS Settings")]
     public Toggle ttsEnabledToggle;
@@ -87,6 +88,7 @@ public class ConfigPanelController : MonoBehaviour
     private const string PREF_API_PROVIDER = "Config_ApiProvider";
     private const string PREF_API_KEY = "Config_ApiKey";
     private const string PREF_MODEL_NAME = "Config_ModelName";
+    private const string PREF_API_ENDPOINT = "Config_ApiEndpoint";
     private const string PREF_WEB_SEARCH = "Config_WebSearch";
 
     // TTS Prefs
@@ -106,10 +108,12 @@ public class ConfigPanelController : MonoBehaviour
     // Multiple API Key and Model Name Support
     private Dictionary<int, string> apiKeys = new Dictionary<int, string>();
     private Dictionary<int, string> modelNames = new Dictionary<int, string>();
+    private Dictionary<int, string> apiEndpoints = new Dictionary<int, string>();
     private int currentApiProviderIndex = 0;
     private int currentLanguageIndex = 0; // 0: Japanese, 1: English
     private const string PREF_API_KEY_PREFIX = "Config_ApiKey_";
     private const string PREF_MODEL_NAME_PREFIX = "Config_ModelName_";
+    private const string PREF_API_ENDPOINT_PREFIX = "Config_ApiEndpoint_";
 
     public bool IsActive => gameObject.activeSelf;
 
@@ -162,23 +166,31 @@ public class ConfigPanelController : MonoBehaviour
         {
             if (apiProviderDropdown.options.Count == 0)
             {
-                apiProviderDropdown.AddOptions(new List<string> { "OpenAI", "Google Gemini", "Anthropic Claude", "Groq", "Vertex AI" });
+                apiProviderDropdown.AddOptions(new List<string> { "OpenAI", "Google Gemini", "Anthropic Claude", "Groq", "Vertex AI", "Custom (OpenAI Compatible)" });
             }
             else
             {
                 // Ensure Vertex AI exists
                 bool hasVertex = false;
+                bool hasCustom = false;
                 foreach (var opt in apiProviderDropdown.options)
                 {
                     if (opt.text == "Vertex AI")
                     {
                         hasVertex = true;
-                        break;
+                    }
+                    if (opt.text == "Custom (OpenAI Compatible)" || opt.text == "Custom")
+                    {
+                        hasCustom = true;
                     }
                 }
                 if (!hasVertex)
                 {
                     apiProviderDropdown.options.Add(new TMP_Dropdown.OptionData("Vertex AI"));
+                }
+                if (!hasCustom)
+                {
+                    apiProviderDropdown.options.Add(new TMP_Dropdown.OptionData("Custom (OpenAI Compatible)"));
                 }
             }
             
@@ -372,6 +384,7 @@ public class ConfigPanelController : MonoBehaviour
             {
                 string key = PlayerPrefs.GetString(PREF_API_KEY_PREFIX + i, "");
                 string modelName = PlayerPrefs.GetString(PREF_MODEL_NAME_PREFIX + i, "");
+                string endpoint = PlayerPrefs.GetString(PREF_API_ENDPOINT_PREFIX + i, "");
                 
                 // Legacy Migration: If Groq (3) is explicitly empty, check old global key
                 // Or just try to migrate global key if specific key is empty
@@ -388,11 +401,19 @@ public class ConfigPanelController : MonoBehaviour
                      if (!string.IsNullOrEmpty(legacyModel)) modelName = legacyModel;
                 }
                 modelNames[i] = modelName;
+
+                if (string.IsNullOrEmpty(endpoint) && i == 5)
+                {
+                     string legacyEndpoint = PlayerPrefs.GetString(PREF_API_ENDPOINT, "http://localhost:11434/v1/chat/completions");
+                     if (!string.IsNullOrEmpty(legacyEndpoint)) endpoint = legacyEndpoint;
+                }
+                apiEndpoints[i] = endpoint;
             }
 
             // Set input field to current provider's buffer
             if (apiKeyInputField) apiKeyInputField.text = apiKeys.ContainsKey(currentApiProviderIndex) ? apiKeys[currentApiProviderIndex] : "";
             if (modelNameInputField) modelNameInputField.text = modelNames.ContainsKey(currentApiProviderIndex) ? modelNames[currentApiProviderIndex] : "";
+            if (endpointInputField) endpointInputField.text = apiEndpoints.ContainsKey(currentApiProviderIndex) ? apiEndpoints[currentApiProviderIndex] : "";
         }
         
         if (webSearchToggle) webSearchToggle.isOn = PlayerPrefs.GetInt(PREF_WEB_SEARCH, 0) == 1;
@@ -417,6 +438,10 @@ public class ConfigPanelController : MonoBehaviour
         {
             modelNames[currentApiProviderIndex] = modelNameInputField.text;
         }
+        if (endpointInputField)
+        {
+            apiEndpoints[currentApiProviderIndex] = endpointInputField.text;
+        }
 
         // Update index
         currentApiProviderIndex = newIndex;
@@ -432,20 +457,29 @@ public class ConfigPanelController : MonoBehaviour
             string modelName = modelNames.ContainsKey(newIndex) ? modelNames[newIndex] : "";
             modelNameInputField.text = modelName;
         }
+        if (endpointInputField)
+        {
+            string endpoint = apiEndpoints.ContainsKey(newIndex) ? apiEndpoints[newIndex] : "";
+            endpointInputField.text = endpoint;
+        }
 
         UpdateVertexFieldsVisibility(newIndex);
     }
 
     /// <summary>
     /// Shows Vertex AI fields only when Vertex AI provider (index 4) is selected.
+    /// Default API Key and Model fields are visible for all except Vertex.
+    /// Custom API fields are visible for Custom (index 5).
     /// </summary>
     private void UpdateVertexFieldsVisibility(int providerIndex)
     {
         bool isVertex = (providerIndex == 4); // PROVIDER_VERTEX
+        bool isCustom = (providerIndex == 5); // PROVIDER_CUSTOM
         if (vertexProjectInputField) vertexProjectInputField.transform.parent.gameObject.SetActive(isVertex);
         if (vertexLocationInputField) vertexLocationInputField.transform.parent.gameObject.SetActive(isVertex);
         if (vertexInfoText) vertexInfoText.gameObject.SetActive(isVertex);
         if (apiKeyInputField) apiKeyInputField.transform.parent.gameObject.SetActive(!isVertex);
+        if (endpointInputField) endpointInputField.transform.parent.gameObject.SetActive(isCustom);
         
         // Hide unused manual Client ID field and Use GCloud toggle UI, as gcloud is now forced
         if (vertexClientIdInputField) vertexClientIdInputField.transform.parent.gameObject.SetActive(false);
@@ -498,6 +532,11 @@ public class ConfigPanelController : MonoBehaviour
             // Ensure current input is in buffer
             modelNames[currentApiProviderIndex] = modelNameInputField.text;
         }
+        if (endpointInputField)
+        {
+            // Ensure current input is in buffer
+            apiEndpoints[currentApiProviderIndex] = endpointInputField.text;
+        }
 
         foreach (var kvp in apiKeys)
         {
@@ -507,10 +546,15 @@ public class ConfigPanelController : MonoBehaviour
         {
             PlayerPrefs.SetString(PREF_MODEL_NAME_PREFIX + kvp.Key, kvp.Value);
         }
+        foreach (var kvp in apiEndpoints)
+        {
+            PlayerPrefs.SetString(PREF_API_ENDPOINT_PREFIX + kvp.Key, kvp.Value);
+        }
 
         // Also update legacy key for compatibility if needed (optional, saving current)
         if (apiKeyInputField) PlayerPrefs.SetString(PREF_API_KEY, apiKeyInputField.text);
         if (modelNameInputField) PlayerPrefs.SetString(PREF_MODEL_NAME, modelNameInputField.text);
+        if (endpointInputField) PlayerPrefs.SetString(PREF_API_ENDPOINT, endpointInputField.text);
 
         if (webSearchToggle) PlayerPrefs.SetInt(PREF_WEB_SEARCH, webSearchToggle.isOn ? 1 : 0);
 
@@ -750,6 +794,7 @@ public class ConfigPanelController : MonoBehaviour
             { "解像度", "Resolution" },
             { "LLM APIプロバイダ", "LLM API Provider" },
             { "LLM モデル名", "LLM Model Name" },
+            { "LLM カスタムURL", "LLM Custom URL" },
             { "LLM Web検索", "LLM Web Search" },
             { "音声合成 (TTS)", "Text-to-Speech (TTS)" },
             { "TTS 有効", "Enable TTS" },

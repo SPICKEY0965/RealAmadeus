@@ -29,6 +29,7 @@ public class AIService : MonoBehaviour
 
     private const int PROVIDER_GROQ = 3;
     private const int PROVIDER_VERTEX = 4;
+    private const int PROVIDER_CUSTOM = 5;
 
     // ── Vertex AI Access Token Auto-Refresh (for gcloud) ──
     private string cachedVertexToken = null;
@@ -59,7 +60,7 @@ public class AIService : MonoBehaviour
     public void SendChat(List<ChatMessage> messages, Action<string> onSuccess, Action<string> onError)
     {
         int provider = PlayerPrefs.GetInt(PREF_API_PROVIDER, 0);
-        const int MAX_PROVIDER = PROVIDER_VERTEX; // highest valid index
+        const int MAX_PROVIDER = PROVIDER_CUSTOM; // highest valid index
         if (provider < 0 || provider > MAX_PROVIDER)
         {
             Debug.LogWarning($"[AIService] 無効なプロバイダーインデックス {provider} を検出。0 (OpenAI) にリセットします。");
@@ -117,6 +118,15 @@ public class AIService : MonoBehaviour
                 }));
 #endif
                 break;
+            case PROVIDER_CUSTOM:
+                string customEndpoint = PlayerPrefs.GetString("Config_ApiEndpoint_5", "http://localhost:11434/v1/chat/completions");
+                if (string.IsNullOrEmpty(customEndpoint) && PlayerPrefs.HasKey("Config_ApiEndpoint"))
+                {
+                    customEndpoint = PlayerPrefs.GetString("Config_ApiEndpoint");
+                }
+                if (string.IsNullOrEmpty(customEndpoint)) customEndpoint = "http://localhost:11434/v1/chat/completions";
+                StartCoroutine(SendCustomOpenAI(customEndpoint, apiKey, model, messages, onSuccess, onError));
+                break;
             default:
                 onError?.Invoke($"Unknown provider index: {provider}");
                 break;
@@ -130,7 +140,7 @@ public class AIService : MonoBehaviour
     public void SendChatStreaming(List<ChatMessage> messages, Action<string> onToken, Action<string> onComplete, Action<string> onError)
     {
         int provider = PlayerPrefs.GetInt(PREF_API_PROVIDER, 0);
-        const int MAX_PROVIDER_S = PROVIDER_VERTEX; // highest valid index
+        const int MAX_PROVIDER_S = PROVIDER_CUSTOM; // highest valid index
         if (provider < 0 || provider > MAX_PROVIDER_S)
         {
             Debug.LogWarning($"[AIService] 無効なプロバイダーインデックス {provider} を検出。0 (OpenAI) にリセットします。");
@@ -178,6 +188,16 @@ public class AIService : MonoBehaviour
                 StartCoroutine(SendVertexAIStreaming(vertexTokenStream, projectId, location, model, messages, onToken, onComplete, onError));
             }));
 #endif
+        }
+        else if (provider == PROVIDER_CUSTOM)
+        {
+            string customEndpoint = PlayerPrefs.GetString("Config_ApiEndpoint_5", "http://localhost:11434/v1/chat/completions");
+            if (string.IsNullOrEmpty(customEndpoint) && PlayerPrefs.HasKey("Config_ApiEndpoint"))
+            {
+                customEndpoint = PlayerPrefs.GetString("Config_ApiEndpoint");
+            }
+            if (string.IsNullOrEmpty(customEndpoint)) customEndpoint = "http://localhost:11434/v1/chat/completions";
+            StartCoroutine(SendCustomOpenAIStreaming(customEndpoint, apiKey, model, messages, onToken, onComplete, onError));
         }
         else
         {
@@ -693,6 +713,138 @@ public class AIService : MonoBehaviour
             if (req.result != UnityWebRequest.Result.Success)
             {
                 onError?.Invoke($"Groq Compound Streaming Error: {req.error}\n{req.downloadHandler?.text}");
+            }
+            else
+            {
+                onComplete?.Invoke(fullResponse.ToString());
+            }
+        }
+    }
+
+    // ─────────────────────────────────────────
+    // Custom OpenAI-Compatible API
+    // ─────────────────────────────────────────
+    private IEnumerator SendCustomOpenAI(string endpointUrl, string apiKey, string model, List<ChatMessage> messages, Action<string> onSuccess, Action<string> onError)
+    {
+        if (string.IsNullOrEmpty(model)) model = "local-model";
+        string url = endpointUrl;
+
+        string messagesJson = BuildOpenAIMessages(messages);
+        string body = $"{{\"model\":\"{EscapeJson(model)}\",\"messages\":{messagesJson},\"max_tokens\":2048,\"temperature\":0.7,\"top_p\":0.9}}";
+
+        using (UnityWebRequest req = new UnityWebRequest(url, "POST"))
+        {
+            byte[] bodyRaw = Encoding.UTF8.GetBytes(body);
+            req.uploadHandler = new UploadHandlerRaw(bodyRaw);
+            req.downloadHandler = new DownloadHandlerBuffer();
+            req.SetRequestHeader("Content-Type", "application/json");
+            
+            // Only add Authorization header if an API key is provided (local providers often don't need one)
+            if (!string.IsNullOrEmpty(apiKey))
+            {
+                req.SetRequestHeader("Authorization", $"Bearer {apiKey}");
+            }
+            req.timeout = 180; // Local inference might take longer
+
+            yield return req.SendWebRequest();
+
+            if (req.result != UnityWebRequest.Result.Success)
+            {
+                onError?.Invoke($"Custom API Error: {req.error}\n{req.downloadHandler?.text}");
+            }
+            else
+            {
+                string response = ExtractOpenAIResponse(req.downloadHandler?.text);
+                onSuccess?.Invoke(response);
+            }
+        }
+    }
+
+    private IEnumerator SendCustomOpenAIStreaming(string endpointUrl, string apiKey, string model, List<ChatMessage> messages, Action<string> onToken, Action<string> onComplete, Action<string> onError)
+    {
+        if (string.IsNullOrEmpty(model)) model = "local-model";
+        string url = endpointUrl;
+
+        string messagesJson = BuildOpenAIMessages(messages);
+        string body = $"{{\"model\":\"{EscapeJson(model)}\",\"messages\":{messagesJson},\"max_tokens\":2048,\"temperature\":0.7,\"top_p\":0.9,\"stream\":true}}";
+
+        using (UnityWebRequest req = new UnityWebRequest(url, "POST"))
+        {
+            byte[] bodyRaw = Encoding.UTF8.GetBytes(body);
+            req.uploadHandler = new UploadHandlerRaw(bodyRaw);
+            req.downloadHandler = new DownloadHandlerBuffer();
+            req.SetRequestHeader("Content-Type", "application/json");
+            
+            if (!string.IsNullOrEmpty(apiKey))
+            {
+                req.SetRequestHeader("Authorization", $"Bearer {apiKey}");
+            }
+            req.SetRequestHeader("Accept", "text/event-stream");
+            req.timeout = 300; // Local stream generation might take long
+
+            var op = req.SendWebRequest();
+            StringBuilder fullResponse = new StringBuilder();
+            int lastProcessedIndex = 0;
+
+            while (!op.isDone)
+            {
+                if (req.downloadHandler != null)
+                {
+                    string currentData = req.downloadHandler.text;
+                    if (currentData.Length > lastProcessedIndex)
+                    {
+                        string newData = currentData.Substring(lastProcessedIndex);
+                        lastProcessedIndex = currentData.Length;
+
+                        string[] lines = newData.Split('\n');
+                        foreach (string line in lines)
+                        {
+                            if (line.StartsWith("data: "))
+                            {
+                                string jsonChunk = line.Substring(6).Trim();
+                                if (jsonChunk == "[DONE]") continue;
+
+                                string token = ExtractStreamToken(jsonChunk);
+                                if (!string.IsNullOrEmpty(token))
+                                {
+                                    fullResponse.Append(token);
+                                    onToken?.Invoke(token);
+                                }
+                            }
+                        }
+                    }
+                }
+                yield return null;
+            }
+
+            if (req.downloadHandler != null)
+            {
+                string finalData = req.downloadHandler.text;
+                if (finalData.Length > lastProcessedIndex)
+                {
+                    string remaining = finalData.Substring(lastProcessedIndex);
+                    string[] lines = remaining.Split('\n');
+                    foreach (string line in lines)
+                    {
+                        if (line.StartsWith("data: "))
+                        {
+                            string jsonChunk = line.Substring(6).Trim();
+                            if (jsonChunk == "[DONE]") continue;
+
+                            string token = ExtractStreamToken(jsonChunk);
+                            if (!string.IsNullOrEmpty(token))
+                            {
+                                fullResponse.Append(token);
+                                onToken?.Invoke(token);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (req.result != UnityWebRequest.Result.Success)
+            {
+                onError?.Invoke($"Custom API Streaming Error: {req.error}\n{req.downloadHandler?.text}");
             }
             else
             {
